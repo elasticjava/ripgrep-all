@@ -2,6 +2,8 @@ pub mod custom;
 pub mod decompress;
 pub mod ffmpeg;
 pub mod mbox;
+pub mod pdf;
+pub mod plaintext;
 pub mod postproc;
 use std::sync::Arc;
 pub mod sqlite;

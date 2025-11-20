@@ -62,6 +62,17 @@ astral-tokio-tar =  "0.5.6"
 tokio-util = {version = "0.7.8", features = ["io", "full"]}
 tree_magic = {package = "tree_magic_mini", version = "3.0.3"}
 
+# PDF support
+pdf-extract = "0.7.0"
+atty = "0.2"
+
+# Ripgrep library integration (local fork with metadata support)
+grep-metadata = {path = "../ripgrep/crates/metadata"}
+grep-searcher = {path = "../ripgrep/crates/searcher"}
+grep-matcher = {path = "../ripgrep/crates/matcher"}
+grep-printer = {path = "../ripgrep/crates/printer"}
+grep-regex = {path = "../ripgrep/crates/regex"}
+
 [dev-dependencies]
 async-recursion = "1.0.4"
 ctor = "0.2.0"

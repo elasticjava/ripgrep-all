@@ -77,6 +77,41 @@ impl HyperlinkTemplate {
         Ok(result)
     }
 
+    /// Substitute variables with metadata support.
+    ///
+    /// Extracts metadata from grep_metadata and builds a variables HashMap.
+    pub fn substitute_with_metadata(
+        &self,
+        path: &str,
+        matchtext: &str,
+        line_number: u64,
+        metadata: Option<&grep_metadata::MatchMetadata>,
+    ) -> Result<String, String> {
+        use std::borrow::Cow;
+
+        let line_str = line_number.to_string();
+        let mut vars: HashMap<&str, Cow<str>> = HashMap::new();
+
+        vars.insert("path", Cow::Borrowed(path));
+        vars.insert("matchtext", Cow::Borrowed(matchtext));
+        vars.insert("line", Cow::Borrowed(&line_str));
+
+        // Extract metadata fields
+        if let Some(meta) = metadata {
+            for (key, value) in meta.iter() {
+                vars.insert(Box::leak(key.as_ref().to_string().into_boxed_str()), Cow::Owned(value.to_string()));
+            }
+        }
+
+        // Convert to HashMap<&str, &str> for substitute
+        let str_vars: HashMap<&str, &str> = vars
+            .iter()
+            .map(|(k, v)| (*k, v.as_ref()))
+            .collect();
+
+        self.substitute(&str_vars)
+    }
+
     /// Return list of placeholder names found in template.
     pub fn placeholders(&self) -> Vec<&str> {
         self.parts
