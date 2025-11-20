@@ -1,3 +1,13 @@
+# Unreleased
+
+### Added
+- Hyperlink support for terminal output with `--hyperlink-format` flag
+  - Create clickable links in supported terminal emulators (iTerm2, kitty, WezTerm, Windows Terminal)
+  - Support for PDF page navigation with `{page}` placeholder
+  - Support for text fragment highlighting with `{matchtext}` placeholder
+  - Example: `rga --hyperlink-format 'file://{path}#page={page}:~:text={matchtext}' search file.pdf`
+  - Opens PDFs directly at the matching page with text highlighted in browser
+
 # 0.10.5 (2024-01-16)
 
 - return the same exit status as rg

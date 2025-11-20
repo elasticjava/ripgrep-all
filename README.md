@@ -173,6 +173,176 @@ The following adapters are disabled by default, and can be enabled using '--rga-
 
 > rga \[RGA OPTIONS\] \[RG OPTIONS\] PATTERN \[PATH \...\]
 
+## Hyperlinks
+
+rga supports creating clickable hyperlinks in terminal output using OSC-8 escape sequences. This enables direct navigation to specific pages in PDFs and other documents.
+
+### PDF Page Navigation
+
+Open PDFs at specific pages with text highlighting:
+
+```bash
+rga --hyperlink-format 'file://{path}#page={page}:~:text={matchtext}' \
+    "search term" ~/Documents/**/*.pdf
+```
+
+Click the result in your terminal → your browser opens the PDF at the matching page with the search term highlighted.
+
+### Available Placeholders
+
+| Placeholder | Description | Example |
+|-------------|-------------|---------|
+| `{path}` | Absolute file path | `/home/user/doc.pdf` |
+| `{page}` | PDF page number | `9` |
+| `{matchtext}` | URL-encoded match text | `temperature%20sensor` |
+| `{line}` | Line number | `42` |
+| `{column}` | Column number | `15` |
+| `{meta:KEY}` | Custom metadata value | `{meta:page}`, `{meta:author}` |
+
+### Metadata-Powered Hyperlinks
+
+rga adapters provide **structured metadata** alongside extracted text. This metadata can be used in hyperlink templates for rich navigation:
+
+**PDF page navigation with text highlighting:**
+```bash
+rga --hyperlink-format='file://{path}#page={meta:page}:~:text={matchtext}' \
+    --color=always "temperature" reports/*.pdf
+```
+- `{meta:page}` → Page number from PDF metadata
+- `{matchtext}` → Actual matched text
+- `:~:text=...` → Chrome Text Fragments syntax for highlighting
+
+**Archive file navigation:**
+```bash
+rga --hyperlink-format='file://{path}#{meta:archive_file}' \
+    "config" archives/*.zip
+```
+- `{meta:archive_file}` → File path inside archive
+
+**Email navigation:**
+```bash
+rga --hyperlink-format='mailto:{meta:from}?subject={meta:subject}' \
+    "invoice" mailbox.mbox
+```
+- `{meta:from}` → Email sender
+- `{meta:subject}` → Email subject
+
+### Terminal Support
+
+Requires terminal emulators with OSC-8 hyperlink support:
+- ✅ iTerm2 (macOS)
+- ✅ kitty
+- ✅ WezTerm
+- ✅ Windows Terminal
+- ✅ VSCode integrated terminal
+- ❌ Classic terminals (Terminal.app < macOS 10.15, GNOME Terminal < 3.34)
+
+### Examples
+
+**PDF with page and text fragment:**
+```bash
+rga --hyperlink-format 'file://{path}#page={page}:~:text={matchtext}' \
+    "temperature" reports/
+```
+
+**Simple file links:**
+```bash
+rga --hyperlink-format 'file://{path}' "TODO" src/
+```
+
+**VS Code links (if using WSL):**
+```bash
+rga --hyperlink-format 'vscode://file/{path}:{line}' "function" src/
+```
+
+## Structured Metadata and JSON Output
+
+rga extracts **structured metadata** from files (page numbers, authors, timestamps, etc.) and makes it available in JSON output and hyperlinks.
+
+### JSON Output with Metadata
+
+Get machine-readable search results with associated metadata:
+
+```bash
+rga --json "temperature" report.pdf
+```
+
+**Example output:**
+
+```json
+{
+  "type": "match",
+  "data": {
+    "path": {
+      "text": "report.pdf"
+    },
+    "lines": {
+      "text": "The temperature sensor readings show...\n"
+    },
+    "line_number": 42,
+    "absolute_offset": 1234,
+    "metadata": {
+      "page": 5,
+      "line": 42
+    }
+  }
+}
+```
+
+### Available Metadata by Adapter
+
+Different adapters provide different metadata fields:
+
+| Adapter | Metadata Fields | Example Values |
+|---------|----------------|----------------|
+| **pdf** | `page`, `line` | `{"page": 5, "line": 42}` |
+| **plaintext** | `line` | `{"line": 100}` |
+| **zip** (via wrapper) | `archive_file`, `page`, `line` | `{"archive_file": "doc.pdf", "page": 1}` |
+| **tar** (via wrapper) | `archive_file`, `line` | `{"archive_file": "file.txt", "line": 10}` |
+| **mbox** (via wrapper) | `archive_file`, `line` | `{"archive_file": "email.eml", "line": 5}` |
+
+### Metadata Use Cases
+
+**Post-processing with jq:**
+
+```bash
+# Extract all matches from page 5
+rga --json "error" logs.pdf | jq 'select(.data.metadata.page == 5)'
+
+# Count matches per page
+rga --json "warning" report.pdf | jq -s 'group_by(.data.metadata.page) | map({page: .[0].data.metadata.page, count: length})'
+
+# Find matches in specific archive files
+rga --json "config" backup.tar.gz | jq 'select(.data.metadata.archive_file | contains("settings"))'
+```
+
+**IDE Integration:**
+
+```bash
+# Generate jump-to-definition links for editors
+rga --json "function" src/ | jq -r '"\(.data.path.text):\(.data.line_number)"'
+```
+
+**Building Search Indexes:**
+
+```bash
+# Create searchable index with metadata
+rga --json "." documents/ | jq -c '{path: .data.path.text, line: .data.line_number, text: .data.lines.text, meta: .data.metadata}' > index.jsonl
+```
+
+### Adapter Architecture
+
+rga supports two adapter APIs:
+
+1. **Modern Adapter API** (recommended): Provides structured metadata via `grep_metadata::MetaRegion`
+   - Used by: PdfAdapter, PlainTextAdapter
+   - Zero parsing overhead, type-safe metadata
+
+2. **Legacy FileAdapter API** (deprecated): Embeds metadata in line prefixes
+   - Used by: ZIP, TAR, Mbox (via FileAdapterWrapper)
+   - Requires string parsing to extract metadata
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed information about the adapter system and how to migrate to the modern API.
 
 ## FLAGS:
 

@@ -194,6 +194,18 @@ pub struct RgaConfig {
     #[serde(skip)] // CLI only
     #[structopt(long, help = "Show version of ripgrep itself")]
     pub rg_version: bool,
+
+    /// Hyperlink format for terminal output.
+    ///
+    /// Creates clickable hyperlinks in supported terminal emulators (iTerm2, kitty, WezTerm, Windows Terminal).
+    /// Available placeholders: {path}, {page}, {matchtext}, {line}, {column}
+    ///
+    /// Example: file://{path}#page={page}:~:text={matchtext}
+    ///
+    /// This enables opening PDFs directly at the matching page with text highlighted in browser.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[structopt(long = "--hyperlink-format", require_equals = true)]
+    pub hyperlink_format: Option<String>,
 }
 
 #[derive(StructOpt, Debug, Deserialize, Serialize, JsonSchema, Default, Clone, PartialEq)]
@@ -403,6 +415,7 @@ pub fn split_args(is_rga_preproc: bool) -> Result<(RgaConfig, Vec<OsString>)> {
             if let Some(arg) = os_arg.to_str() {
                 arg.starts_with("--rga-")
                     || arg.starts_with("--rg-")
+                    || arg.starts_with("--hyperlink-format")
                     || arg == "--help"
                     || arg == "-h"
                     || arg == "--version"

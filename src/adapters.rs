@@ -1,7 +1,10 @@
 pub mod custom;
 pub mod decompress;
 pub mod ffmpeg;
+pub mod file_adapter_wrapper;
 pub mod mbox;
+pub mod pdf;
+pub mod plaintext;
 pub mod postproc;
 use std::sync::Arc;
 pub mod sqlite;
@@ -79,6 +82,88 @@ pub trait GetMetadata {
     fn metadata(&self) -> &AdapterMeta;
 }
 
+/// **DEPRECATED**: Legacy adapter trait that uses line prefixes for metadata.
+///
+/// # Migration to Modern API
+///
+/// This trait is deprecated in favor of the more efficient `Adapter` trait (see `src/extraction.rs`).
+/// The old API has significant limitations:
+///
+/// ## Problems with FileAdapter
+///
+/// 1. **Inefficient metadata encoding**: Metadata is embedded in line prefixes like
+///    `"archive.zip: inner.pdf: Page 1: actual content"`, requiring string parsing
+///    to extract structured information (page numbers, file paths).
+///
+/// 2. **Loss of type safety**: Metadata is just strings, not typed values. This makes
+///    JSON output and hyperlink generation require additional parsing logic.
+///
+/// 3. **Performance overhead**: The FileAdapterWrapper must parse every line's prefix
+///    to reconstruct metadata that was already available in the original adapter.
+///
+/// ## Modern Adapter API
+///
+/// The new `Adapter` trait (implemented by `PdfAdapter`, `PlainTextAdapter`) provides:
+///
+/// 1. **Structured metadata**: Uses `grep_metadata::MetaRegion` with typed values
+///    (integers, strings) associated with byte ranges.
+///
+/// 2. **Direct integration**: Metadata is available to ripgrep's search engine without
+///    string parsing, enabling efficient JSON output and OSC-8 hyperlinks.
+///
+/// 3. **Extensibility**: Easy to add new metadata types (page numbers, timestamps,
+///    coordinates, etc.) without changing the output format.
+///
+/// ## Reference Implementation
+///
+/// See `src/adapters/pdf.rs` (PdfAdapter) for a complete example of the modern API.
+/// It extracts page numbers directly as `MetaValue::Int` rather than embedding them
+/// in text prefixes.
+///
+/// ## Migration Guide
+///
+/// To migrate an existing FileAdapter to the modern API:
+///
+/// ```rust,ignore
+/// // OLD: FileAdapter trait
+/// impl FileAdapter for MyAdapter {
+///     async fn adapt(&self, info: AdaptInfo, ...) -> Result<AdaptedFilesIterBox> {
+///         // Returns stream with line prefixes like "file.ext: Page 1: content"
+///     }
+/// }
+///
+/// // NEW: Adapter trait
+/// impl Adapter for MyAdapter {
+///     async fn extract(&self, reader: Box<dyn AsyncRead + Send + Unpin>)
+///         -> Result<ExtractionOutput>
+///     {
+///         // Extract content
+///         let text = extract_text(reader).await?;
+///
+///         // Create metadata regions with byte offsets
+///         let mut regions = Vec::new();
+///         let mut meta = MatchMetadata::new();
+///         meta.insert("page", MetaValue::Int(1));
+///         regions.push(MetaRegion::new(0, text.len() as u64, meta));
+///
+///         // Return structured output
+///         Ok(ExtractionOutput::new(text, VecMetaProvider::new(regions)))
+///     }
+/// }
+/// ```
+///
+/// ## Compatibility
+///
+/// Existing FileAdapter implementations continue to work via `FileAdapterWrapper`,
+/// which handles the string-to-metadata conversion. However, new adapters should
+/// use the modern API directly for better performance and maintainability.
+#[deprecated(
+    since = "0.10.11",
+    note = "Use the Adapter trait instead (see src/extraction.rs and src/adapters/pdf.rs). \
+            FileAdapter uses inefficient line-prefix metadata encoding. The modern Adapter API \
+            provides structured metadata via grep_metadata::MetaRegion for better performance \
+            and integration with JSON output and OSC-8 hyperlinks."
+)]
 #[async_trait]
 pub trait FileAdapter: GetMetadata + Send + Sync {
     /// adapt a file.
