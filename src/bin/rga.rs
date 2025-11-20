@@ -243,8 +243,8 @@ fn list_adapters(_config: RgaConfig) -> Result<()> {
     println!("                .py, .js, .ts, .rs, .java, .c, .cpp, .h, .hpp");
     println!("                .sh, .bash, .zsh, .fish, .xml, .html, .css, .sql\n");
 
-    println!("Note: Only PDF and PlainText adapters are integrated with the new async engine.");
-    println!("      Other adapters (ZIP, TAR, etc.) require FileAdapter→Adapter wrapper (TODO).");
+    println!("Note: All adapters (PDF, PlainText, ZIP, TAR, Mbox, etc.) are integrated with the new async engine.");
+    println!("      Recursive adapters use FileAdapterWrapper with full multi-file and recursion support.");
 
     Ok(())
 }
@@ -309,18 +309,14 @@ async fn main() -> Result<()> {
     for file_adapter in all_file_adapters {
         let adapter_name = file_adapter.metadata().name.as_str();
 
-        // Skip adapters that recurse (ZIP, TAR) for now - they need multi-file support
-        if file_adapter.metadata().recurses {
-            log::debug!("Skipping recursive adapter: {}", adapter_name);
-            continue;
-        }
-
         // Skip adapters we already have native implementations for
         if adapter_name == "pdf" || adapter_name == "plaintext" {
             continue;
         }
 
-        log::debug!("Wrapping FileAdapter: {}", adapter_name);
+        // Wrap all FileAdapters (including recursive ones like ZIP, TAR, Mbox)
+        // FileAdapterWrapper now handles multi-file streams and recursion via loop_adapt
+        log::debug!("Wrapping FileAdapter '{}' (recurses={})", adapter_name, file_adapter.metadata().recurses);
         adapters.push(Arc::new(FileAdapterWrapper::new(file_adapter)));
     }
 

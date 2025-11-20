@@ -3,13 +3,15 @@
 //! This allows using existing FileAdapter implementations (like decompress, mbox, etc.)
 //! with the new async extraction API.
 //!
-//! **Limitation**: Only supports FileAdapters that output a single file.
-//! Archive adapters (ZIP, TAR) that output multiple files are not supported.
+//! **Multi-file support**: Handles FileAdapters that output multiple files (ZIP, TAR, Mbox).
+//! Uses the existing loop_adapt logic from preproc.rs to handle recursive extraction.
 
 use crate::adapted_iter::AdaptedFilesIterBox;
 use crate::adapters::{AdaptInfo, FileAdapter};
 use crate::extraction::{Adapter, ExtractionOutput};
 use crate::matching::FileMatcher;
+use crate::preproc::loop_adapt;
+use crate::recurse::concat_read_streams;
 use anyhow::{Context, Result};
 use grep_metadata::VecMetaProvider;
 use std::path::Path;
@@ -74,7 +76,6 @@ impl Adapter for FileAdapterWrapper {
         mut reader: Box<dyn AsyncRead + Send + Unpin>,
     ) -> Result<ExtractionOutput> {
         // Read the entire input into memory
-        // TODO: This is memory-intensive. Consider streaming approach.
         let mut buffer = Vec::new();
         reader
             .read_to_end(&mut buffer)
@@ -102,90 +103,64 @@ impl Adapter for FileAdapterWrapper {
             archive_recursion_depth: 0,
             inp: Box::pin(file),
             line_prefix: String::new(),
-            postprocess: false,
+            postprocess: true, // Enable postprocessing for proper formatting
             config: crate::config::RgaConfig::default(),
         };
 
-        // Call FileAdapter.adapt()
-        let mut stream: AdaptedFilesIterBox = self
-            .file_adapter
-            .adapt(adapt_info, &self.detection_reason)
-            .await
-            .context("FileAdapter.adapt() failed")?;
+        // Use loop_adapt for full recursive extraction
+        // This handles:
+        // - Multiple files in archives (ZIP, TAR, Mbox)
+        // - Recursive extraction (ZIP containing PDF, TAR containing ZIP, etc.)
+        // - Proper adapter selection for each file
+        let adapted_stream = loop_adapt(
+            self.file_adapter.as_ref(),
+            self.detection_reason.clone(),
+            adapt_info,
+        )
+        .await
+        .context("loop_adapt failed")?;
 
-        // Take the first (and hopefully only) file from the stream
-        let first_file = stream
-            .next()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("FileAdapter produced no output"))??;
+        // Concatenate all extracted streams into one
+        // This merges all files from the archive into a single stream
+        let mut concatenated = concat_read_streams(adapted_stream);
 
-        // Read the extracted content
+        // Read all extracted content
         let mut extracted_content = Vec::new();
-        let mut reader = first_file.inp;
-
-        tokio::io::copy(&mut reader, &mut extracted_content)
+        concatenated
+            .read_to_end(&mut extracted_content)
             .await
-            .context("Failed to read extracted content")?;
+            .context("Failed to read concatenated streams")?;
 
         // Convert to string
         let text = String::from_utf8_lossy(&extracted_content).to_string();
 
-        // Create metadata with adapter-specific information
-        // Parse the line_prefix from first_file to extract metadata like page numbers, archive paths, etc.
+        // Parse metadata from line prefixes in the output
+        // Format: "PREFIX:file.txt: content" where PREFIX contains metadata
+        // Example: "myarchive.zip: inner.txt: Page 1: content"
         let mut regions = Vec::new();
-
-        // Parse adapter-specific metadata from line_prefix
-        // Format: "[adapter_info]" - e.g., "[page=1]", "[archive:path/to/file.txt]"
-        // Generic approach: Accept any key-value pairs from adapters
-        // Use Box::leak to convert owned strings to 'static lifetime for MatchMetadata keys
-        use std::collections::HashMap;
-
-        let mut parsed_meta: HashMap<&'static str, grep_metadata::MetaValue> = HashMap::new();
-
-        if !first_file.line_prefix.is_empty() {
-            let prefix = first_file.line_prefix.clone();
-            // Parse metadata from line_prefix
-            // Example: "[page=1,chapter=Introduction]" or "[archive:file.txt]"
-            let meta_str = prefix.trim_start_matches('[').trim_end_matches(']');
-
-            if meta_str != prefix.as_str() {
-                // Successfully stripped brackets, parse the content
-                for pair in meta_str.split(',') {
-                    if let Some((key, value)) = pair.split_once('=') {
-                        // Generic approach: leak the key string to get 'static lifetime
-                        // This is acceptable for metadata keys (small, infrequent allocations)
-                        let key_static: &'static str = Box::leak(key.trim().to_string().into_boxed_str());
-
-                        // Try to parse as integer first, otherwise as string
-                        if let Ok(int_val) = value.parse::<i64>() {
-                            parsed_meta.insert(key_static, grep_metadata::MetaValue::Int(int_val));
-                        } else {
-                            parsed_meta.insert(key_static, grep_metadata::MetaValue::Str(value.trim().to_string().into()));
-                        }
-                    } else if pair.starts_with("archive:") {
-                        // Archive path format: "archive:path/to/file"
-                        let archive_path = pair.trim_start_matches("archive:").to_string();
-                        let key_static: &'static str = Box::leak("archive_file".to_string().into_boxed_str());
-                        parsed_meta.insert(key_static, grep_metadata::MetaValue::Str(archive_path.into()));
-                    }
-                }
-            }
-        }
-
-        // Add line-level metadata similar to PlainTextAdapter
-        // This ensures we have at least basic line numbers
         let mut current_offset = 0u64;
+
         for (line_num, line) in text.lines().enumerate() {
             let line_len = line.len() as u64 + 1; // +1 for newline
             let mut line_meta = grep_metadata::MatchMetadata::new();
             line_meta.insert("line", grep_metadata::MetaValue::Int((line_num + 1) as i64));
 
-            // Inherit adapter metadata for each line
-            for (key, value) in &parsed_meta {
-                line_meta.insert(*key, value.clone());
+            // Try to extract archive path from line prefix
+            // Format: "archive.zip: inner_file.txt: actual content"
+            if let Some(colon_pos) = line.find(':') {
+                let prefix_part = &line[..colon_pos];
+                if !prefix_part.is_empty() {
+                    // Store archive path as metadata
+                    let archive_file_key: &'static str =
+                        Box::leak("archive_file".to_string().into_boxed_str());
+                    line_meta.insert(
+                        archive_file_key,
+                        grep_metadata::MetaValue::Str(prefix_part.to_string().into()),
+                    );
+                }
             }
 
-            let region = grep_metadata::MetaRegion::new(current_offset, line_len, line_meta);
+            let region = grep_metadata::MetaRegion::new(current_offset, current_offset + line_len, line_meta);
             regions.push(region);
             current_offset += line_len;
         }
