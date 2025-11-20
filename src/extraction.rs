@@ -72,18 +72,146 @@ impl ExtractionOutput {
 
 use tokio::io::AsyncRead;
 
-/// Trait for file format adapters.
+/// Modern adapter trait for file format extraction with structured metadata.
 ///
-/// Async interface for extracting text and metadata from files.
+/// This is the **preferred API** for implementing new adapters. It replaces the deprecated
+/// `FileAdapter` trait which used inefficient line-prefix metadata encoding.
+///
+/// # Design Philosophy
+///
+/// The `Adapter` trait is designed around three principles:
+///
+/// 1. **Structured metadata**: Metadata is represented as typed key-value pairs
+///    (`MetaValue::Int`, `MetaValue::Str`) associated with byte ranges, not embedded
+///    in text output. This enables efficient JSON serialization and hyperlink generation.
+///
+/// 2. **Zero-copy integration**: Metadata regions use byte offsets that align with
+///    ripgrep's search results, eliminating the need for post-processing or reparsing.
+///
+/// 3. **Extensibility**: Adding new metadata types (e.g., timestamps, coordinates,
+///    confidence scores) requires no changes to the output format or parsing logic.
+///
+/// # Metadata Capabilities
+///
+/// Metadata extracted by adapters enables powerful features:
+///
+/// ## JSON Output
+///
+/// Each search match includes associated metadata:
+///
+/// ```json
+/// {
+///   "path": "document.pdf",
+///   "line": 42,
+///   "match": "search term",
+///   "metadata": {
+///     "page": 3,
+///     "confidence": 0.95
+///   }
+/// }
+/// ```
+///
+/// ## OSC-8 Hyperlinks
+///
+/// Metadata can be used in hyperlink templates for clickable terminal output:
+///
+/// ```bash
+/// rga --hyperlink-format='file://{path}#page={meta:page}:~:text={matchtext}' \
+///     --color=always "search term" document.pdf
+/// ```
+///
+/// This generates OSC-8 escape sequences that terminals can render as clickable links
+/// to specific pages with text highlighting (Chrome Text Fragments).
+///
+/// ## Filtering and Aggregation
+///
+/// Metadata enables rich querying (future):
+///
+/// ```bash
+/// rga --meta-filter='page >= 10 && page <= 20' "term" document.pdf
+/// rga --group-by='meta:page' --count "term" *.pdf
+/// ```
+///
+/// # Implementation Guide
+///
+/// See `src/adapters/pdf.rs` for a complete reference implementation. Key steps:
+///
+/// 1. Extract text content as `Vec<u8>` (UTF-8)
+/// 2. Identify logical regions (pages, sections, emails, etc.)
+/// 3. Create `MetaRegion` for each region with byte offsets
+/// 4. Attach typed metadata (page numbers, timestamps, etc.)
+/// 5. Return `ExtractionOutput` with text and metadata
+///
+/// # Example
+///
+/// ```rust,ignore
+/// use grep_metadata::{MatchMetadata, MetaRegion, MetaValue, VecMetaProvider};
+/// use crate::extraction::{Adapter, ExtractionOutput};
+///
+/// struct MyAdapter;
+///
+/// #[async_trait::async_trait]
+/// impl Adapter for MyAdapter {
+///     fn name(&self) -> &str { "my_format" }
+///
+///     fn can_handle(&self, path: &Path) -> bool {
+///         path.extension().map_or(false, |e| e == "myext")
+///     }
+///
+///     async fn extract(&self, mut reader: Box<dyn AsyncRead + Send + Unpin>)
+///         -> Result<ExtractionOutput>
+///     {
+///         // 1. Extract text
+///         let mut text = Vec::new();
+///         reader.read_to_end(&mut text).await?;
+///
+///         // 2. Create metadata (example: mark first 100 bytes as "section 1")
+///         let mut meta = MatchMetadata::new();
+///         meta.insert("section", MetaValue::Int(1));
+///         let region = MetaRegion::new(0, 100, meta);
+///
+///         // 3. Return structured output
+///         Ok(ExtractionOutput::new(text, VecMetaProvider::new(vec![region])))
+///     }
+/// }
+/// ```
+///
+/// # Performance Characteristics
+///
+/// - **No parsing overhead**: Metadata is created once during extraction, not parsed
+///   from text prefixes on every match.
+/// - **Efficient lookup**: `VecMetaProvider` uses binary search for O(log n) metadata
+///   lookup by byte offset.
+/// - **Memory efficient**: Metadata regions share immutable metadata maps when possible.
+///
+/// # Migration from FileAdapter
+///
+/// See the deprecation notice on `FileAdapter` trait in `src/adapters.rs` for a
+/// detailed migration guide.
 #[async_trait::async_trait]
 pub trait Adapter: Send + Sync {
-    /// Get adapter metadata (name, version, etc.).
+    /// Get adapter name (lowercase, alphanumeric, used for logging and selection).
     fn name(&self) -> &str;
 
-    /// Check if this adapter can handle the given file.
+    /// Check if this adapter can handle the given file path.
+    ///
+    /// Typically checks file extension or MIME type. This is called during
+    /// adapter selection to find the appropriate handler for each file.
     fn can_handle(&self, path: &Path) -> bool;
 
-    /// Extract text and metadata from the input.
+    /// Extract text and metadata from the input stream.
+    ///
+    /// # Returns
+    ///
+    /// - `Ok(ExtractionOutput)` with extracted text and metadata regions
+    /// - `Err` if extraction fails (corrupt file, unsupported format, etc.)
+    ///
+    /// # Metadata Guidelines
+    ///
+    /// - Use byte offsets that align with the returned text
+    /// - Prefer typed metadata (`MetaValue::Int`, `MetaValue::Str`) over strings
+    /// - Use lowercase, underscore-separated keys (`page`, `timestamp`, `author`)
+    /// - Include only metadata useful for searching or navigation
     async fn extract(&self, reader: Box<dyn AsyncRead + Send + Unpin>) -> Result<ExtractionOutput>;
 }
 

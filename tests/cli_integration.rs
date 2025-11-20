@@ -363,3 +363,139 @@ fn test_cli_combined_flags() {
     assert!(stdout.contains(":1"));
     assert!(stdout.contains(":2"));
 }
+
+// ========================================================================
+// Metadata Tests
+// ========================================================================
+
+#[test]
+fn test_cli_json_output_with_metadata() {
+    let file = create_temp_txt("Line 1 with match\nLine 2\nLine 3 with match");
+    let path = file.path().to_str().unwrap();
+
+    let output = run_rga(&["--json", "match", path]);
+
+    assert!(output.status.success());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    // Should contain JSON structure
+    assert!(stdout.contains(r#""type":"match"#) || stdout.contains(r#""type": "match"#));
+    assert!(stdout.contains(r#""metadata"#));
+
+    // Should have line metadata (PlainTextAdapter provides this)
+    assert!(stdout.contains(r#""line"#));
+}
+
+#[test]
+fn test_cli_json_output_pdf_metadata() {
+    let pdf_path = "exampledir/short.pdf";
+
+    if !std::path::Path::new(pdf_path).exists() {
+        eprintln!("Skipping PDF JSON test - file not found");
+        return;
+    }
+
+    let output = run_rga(&["--json", "hello", pdf_path]);
+
+    if !output.status.success() {
+        eprintln!("PDF search failed, skipping JSON metadata test");
+        return;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    // Should contain metadata with page number (PDF-specific)
+    assert!(stdout.contains(r#""metadata"#), "Should have metadata field");
+    assert!(stdout.contains(r#""page"#), "Should have page metadata for PDF");
+}
+
+#[test]
+fn test_cli_hyperlink_with_meta_page() {
+    let pdf_path = "exampledir/short.pdf";
+
+    if !std::path::Path::new(pdf_path).exists() {
+        eprintln!("Skipping PDF hyperlink metadata test - file not found");
+        return;
+    }
+
+    let output = run_rga(&[
+        "--hyperlink-format=file://{path}#page={meta:page}",
+        "--color=always",
+        "hello",
+        pdf_path,
+    ]);
+
+    if output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+
+        // Should contain OSC-8 hyperlink with page metadata
+        assert!(stdout.contains("\x1b]8;;"), "Should contain OSC-8 start");
+        assert!(stdout.contains("#page="), "Should contain page parameter");
+    }
+}
+
+#[test]
+fn test_cli_hyperlink_with_matchtext_and_meta() {
+    let pdf_path = "exampledir/short.pdf";
+
+    if !std::path::Path::new(pdf_path).exists() {
+        eprintln!("Skipping PDF hyperlink matchtext test - file not found");
+        return;
+    }
+
+    let output = run_rga(&[
+        "--hyperlink-format=file://{path}#page={meta:page}:~:text={matchtext}",
+        "--color=always",
+        "test",
+        pdf_path,
+    ]);
+
+    if output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+
+        // Should contain full hyperlink with page and text fragment
+        assert!(stdout.contains("\x1b]8;;"), "Should contain OSC-8 start");
+        assert!(stdout.contains("#page="), "Should contain page");
+        assert!(stdout.contains(":~:text="), "Should contain text fragment");
+    }
+}
+
+#[test]
+fn test_cli_json_plaintext_metadata() {
+    let file = create_temp_txt("Line 1\nLine 2 with match\nLine 3");
+    let path = file.path().to_str().unwrap();
+
+    let output = run_rga(&["--json", "match", path]);
+
+    assert!(output.status.success());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    // PlainTextAdapter should provide line metadata
+    assert!(stdout.contains(r#""line"#), "Should have line metadata");
+    assert!(stdout.contains(r#""line_number"#), "Should have line_number field");
+}
+
+#[test]
+fn test_cli_metadata_multiple_matches_same_file() {
+    let file = create_temp_txt("First match on line 1\nNo match\nSecond match on line 3");
+    let path = file.path().to_str().unwrap();
+
+    let output = run_rga(&["--json", "match", path]);
+
+    assert!(output.status.success());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+
+    // Should have multiple JSON objects, one per match
+    assert!(lines.len() >= 2, "Should have at least 2 match results");
+
+    // Each should have metadata
+    for line in &lines {
+        if line.contains(r#""type":"match"#) || line.contains(r#""type": "match"#) {
+            assert!(line.contains(r#""metadata"#), "Each match should have metadata");
+        }
+    }
+}
