@@ -28,9 +28,12 @@ struct RipgrepArgs {
     ignore_case: bool,
     line_number: bool,
     count: bool,
+    #[allow(dead_code)] // TODO: Implement context lines display
     before_context: usize,
+    #[allow(dead_code)] // TODO: Implement context lines display
     after_context: usize,
     color: ColorChoice,
+    #[allow(dead_code)] // TODO: Implement JSON output format
     json: bool,
     quiet: bool,
     max_count: Option<usize>,
