@@ -6,6 +6,7 @@ use crate::extraction::{Adapter, ExtractionOutput};
 use anyhow::{Context, Result};
 use grep_metadata::{MatchMetadata, MetaRegion, MetaValue, VecMetaProvider};
 use pdf_extract::extract_text_from_mem;
+use std::panic;
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -40,8 +41,20 @@ impl Adapter for PdfAdapter {
             .context("Failed to read PDF data")?;
 
         // Extract text (pdf-extract provides all text, not page-by-page)
-        let full_text =
-            extract_text_from_mem(&pdf_data).context("Failed to extract text from PDF")?;
+        // Use catch_unwind to handle panics from pdf-extract library
+        let full_text = panic::catch_unwind(|| extract_text_from_mem(&pdf_data))
+            .map_err(|e| {
+                // Extract panic message if available
+                let panic_msg = if let Some(s) = e.downcast_ref::<&str>() {
+                    s.to_string()
+                } else if let Some(s) = e.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "Unknown panic".to_string()
+                };
+                anyhow::anyhow!("PDF extraction panicked: {}. This PDF may use unsupported features. Try using a different PDF reader or converter.", panic_msg)
+            })?
+            .context("Failed to extract text from PDF")?;
 
         // For now, create a single region for the entire document
         // TODO: Future enhancement - parse page breaks from PDF structure
