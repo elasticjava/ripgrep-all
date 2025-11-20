@@ -173,6 +173,58 @@ The following adapters are disabled by default, and can be enabled using '--rga-
 
 > rga \[RGA OPTIONS\] \[RG OPTIONS\] PATTERN \[PATH \...\]
 
+## Hyperlinks
+
+rga supports creating clickable hyperlinks in terminal output using OSC-8 escape sequences. This enables direct navigation to specific pages in PDFs and other documents.
+
+### PDF Page Navigation
+
+Open PDFs at specific pages with text highlighting:
+
+```bash
+rga --hyperlink-format 'file://{path}#page={page}:~:text={matchtext}' \
+    "search term" ~/Documents/**/*.pdf
+```
+
+Click the result in your terminal → your browser opens the PDF at the matching page with the search term highlighted.
+
+### Available Placeholders
+
+| Placeholder | Description | Example |
+|-------------|-------------|---------|
+| `{path}` | Absolute file path | `/home/user/doc.pdf` |
+| `{page}` | PDF page number | `9` |
+| `{matchtext}` | URL-encoded match text | `temperature%20sensor` |
+| `{line}` | Line number | `42` |
+| `{column}` | Column number | `15` |
+
+### Terminal Support
+
+Requires terminal emulators with OSC-8 hyperlink support:
+- ✅ iTerm2 (macOS)
+- ✅ kitty
+- ✅ WezTerm
+- ✅ Windows Terminal
+- ✅ VSCode integrated terminal
+- ❌ Classic terminals (Terminal.app < macOS 10.15, GNOME Terminal < 3.34)
+
+### Examples
+
+**PDF with page and text fragment:**
+```bash
+rga --hyperlink-format 'file://{path}#page={page}:~:text={matchtext}' \
+    "temperature" reports/
+```
+
+**Simple file links:**
+```bash
+rga --hyperlink-format 'file://{path}' "TODO" src/
+```
+
+**VS Code links (if using WSL):**
+```bash
+rga --hyperlink-format 'vscode://file/{path}:{line}' "function" src/
+```
 
 ## FLAGS:
 
