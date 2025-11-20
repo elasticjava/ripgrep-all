@@ -203,7 +203,7 @@ pub struct RgaConfig {
     /// Example: file://{path}#page={page}:~:text={matchtext}
     ///
     /// This enables opening PDFs directly at the matching page with text highlighted in browser.
-    #[serde(skip)] // CLI only
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[structopt(long = "--hyperlink-format", require_equals = true)]
     pub hyperlink_format: Option<String>,
 }
@@ -415,6 +415,7 @@ pub fn split_args(is_rga_preproc: bool) -> Result<(RgaConfig, Vec<OsString>)> {
             if let Some(arg) = os_arg.to_str() {
                 arg.starts_with("--rga-")
                     || arg.starts_with("--rg-")
+                    || arg.starts_with("--hyperlink-format")
                     || arg == "--help"
                     || arg == "-h"
                     || arg == "--version"

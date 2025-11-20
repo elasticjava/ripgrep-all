@@ -11,7 +11,6 @@ use anyhow::{Context, Result};
 use grep_matcher::Matcher;
 use grep_searcher::{Searcher, Sink, SinkMatch, SinkMatchWithMeta, SinkWithMeta};
 use std::path::Path;
-use std::fs::File;
 use std::sync::Arc;
 
 /// Match result with metadata.
@@ -29,6 +28,12 @@ pub struct MatchResult {
     /// Match start/end within the line (byte offsets)
     pub match_start: usize,
     pub match_end: usize,
+
+    /// Lines before the match (for context display)
+    pub context_before: Vec<String>,
+
+    /// Lines after the match (for context display)
+    pub context_after: Vec<String>,
 
     /// Metadata associated with this match (e.g., page number, chapter, etc.)
     pub metadata: Option<grep_metadata::MatchMetadata>,
@@ -54,29 +59,43 @@ impl RgaEngine {
     }
 
     /// Extract text and metadata from a file.
-    pub fn extract(&self, path: &Path) -> Result<ExtractionOutput> {
+    pub async fn extract(&self, path: &Path) -> Result<ExtractionOutput> {
         let adapter = self
             .select_adapter(path)
             .with_context(|| format!("No adapter found for: {}", path.display()))?;
 
-        let file = File::open(path)?;
-        let reader: Box<dyn std::io::Read + Send> = Box::new(file);
+        let file = tokio::fs::File::open(path).await?;
+        let reader: Box<dyn tokio::io::AsyncRead + Send + Unpin> = Box::new(file);
 
-        adapter.extract(reader)
+        adapter.extract(reader).await
     }
 
     /// Search a file and return matches with metadata.
-    pub fn search<M: Matcher>(
+    ///
+    /// # Arguments
+    /// * `path` - File path to search
+    /// * `matcher` - Regex matcher
+    /// * `before_context` - Number of lines to show before each match
+    /// * `after_context` - Number of lines to show after each match
+    /// * `invert_match` - Invert match (show non-matching lines)
+    ///
+    /// # Note
+    /// Context lines are implemented manually because `search_slice_with_metadata()`
+    /// doesn't support the context() callbacks.
+    pub async fn search<M: Matcher>(
         &self,
         path: &Path,
         matcher: M,
+        before_context: usize,
+        after_context: usize,
+        invert_match: bool,
     ) -> Result<Vec<MatchResult>>
     where
         std::io::Error: From<<M as grep_matcher::Matcher>::Error>,
     {
-        let extraction = self.extract(path)?;
+        let extraction = self.extract(path).await?;
 
-        // Create a custom sink to capture matches
+        // Simple sink that just captures matches (no context tracking needed)
         struct CaptureSink {
             matches: Vec<MatchResult>,
         }
@@ -89,7 +108,6 @@ impl RgaEngine {
                 _searcher: &Searcher,
                 _mat: &SinkMatch<'_>,
             ) -> Result<bool, Self::Error> {
-                // Should not be called when using matched_with_meta
                 panic!("matched() should not be called");
             }
         }
@@ -102,21 +120,17 @@ impl RgaEngine {
             ) -> Result<bool, Self::Error> {
                 let byte_offset = mat.base.absolute_byte_offset();
                 let line_number = mat.base.line_number().unwrap_or(1);
-
-                // Get the line text
                 let line_text = String::from_utf8_lossy(mat.base.bytes()).to_string();
-
-                // Clone metadata if present
                 let metadata = mat.metadata.cloned();
 
-                // For simplicity, return the whole line. In a more complete implementation,
-                // we would extract individual match positions within the line.
                 self.matches.push(MatchResult {
                     byte_offset,
                     line_number,
                     line_text,
                     match_start: 0,
                     match_end: mat.base.bytes().len(),
+                    context_before: Vec::new(), // Will be filled below
+                    context_after: Vec::new(),  // Will be filled below
                     metadata,
                 });
 
@@ -128,13 +142,45 @@ impl RgaEngine {
             matches: Vec::new(),
         };
 
-        let mut searcher = Searcher::new();
+        // Search without context (search_slice_with_metadata doesn't support it)
+        let mut searcher = grep_searcher::SearcherBuilder::new()
+            .invert_match(invert_match)
+            .build();
+
         searcher.search_slice_with_metadata(
             &matcher,
             &extraction.text,
             Some(&extraction.metadata),
             &mut sink,
         )?;
+
+        // Manually add context lines by parsing the extracted text
+        if before_context > 0 || after_context > 0 {
+            let text_str = String::from_utf8_lossy(&extraction.text);
+            let all_lines: Vec<&str> = text_str.lines().collect();
+
+            for match_result in &mut sink.matches {
+                let match_line_idx = (match_result.line_number as usize).saturating_sub(1);
+
+                // Add before-context lines
+                if before_context > 0 && match_line_idx > 0 {
+                    let start_idx = match_line_idx.saturating_sub(before_context);
+                    for i in start_idx..match_line_idx {
+                        if i < all_lines.len() {
+                            match_result.context_before.push(all_lines[i].to_string());
+                        }
+                    }
+                }
+
+                // Add after-context lines
+                if after_context > 0 && match_line_idx + 1 < all_lines.len() {
+                    let end_idx = (match_line_idx + 1 + after_context).min(all_lines.len());
+                    for i in (match_line_idx + 1)..end_idx {
+                        match_result.context_after.push(all_lines[i].to_string());
+                    }
+                }
+            }
+        }
 
         Ok(sink.matches)
     }
@@ -160,8 +206,8 @@ mod tests {
         assert!(engine.select_adapter(pdf_path).is_none());
     }
 
-    #[test]
-    fn test_engine_extract() -> Result<()> {
+    #[tokio::test]
+    async fn test_engine_extract() -> Result<()> {
         let adapters: Vec<Arc<dyn Adapter>> = vec![Arc::new(PlainTextAdapter::new())];
         let engine = RgaEngine::new(adapters);
 
@@ -174,7 +220,7 @@ mod tests {
         let temp_path = temp_file.path().with_extension("txt");
         std::fs::copy(temp_file.path(), &temp_path)?;
 
-        let output = engine.extract(&temp_path)?;
+        let output = engine.extract(&temp_path).await?;
 
         assert_eq!(output.text_str().unwrap(), "Line 1\nLine 2\nLine 3\n");
         assert_eq!(output.region_count(), 3);
@@ -185,8 +231,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_engine_search_simple() -> Result<()> {
+    #[tokio::test]
+    async fn test_engine_search_simple() -> Result<()> {
         let adapters: Vec<Arc<dyn Adapter>> = vec![Arc::new(PlainTextAdapter::new())];
         let engine = RgaEngine::new(adapters);
 
@@ -200,7 +246,7 @@ mod tests {
 
         // Search for "Hello"
         let matcher = grep_regex::RegexMatcher::new("Hello")?;
-        let matches = engine.search(&temp_path, matcher)?;
+        let matches = engine.search(&temp_path, matcher, 0, 0, false).await?;
 
         assert_eq!(matches.len(), 2);
 
@@ -220,8 +266,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_engine_search_no_matches() -> Result<()> {
+    #[tokio::test]
+    async fn test_engine_search_no_matches() -> Result<()> {
         let adapters: Vec<Arc<dyn Adapter>> = vec![Arc::new(PlainTextAdapter::new())];
         let engine = RgaEngine::new(adapters);
 
@@ -234,7 +280,7 @@ mod tests {
 
         // Search for pattern that doesn't exist
         let matcher = grep_regex::RegexMatcher::new("NOTFOUND")?;
-        let matches = engine.search(&temp_path, matcher)?;
+        let matches = engine.search(&temp_path, matcher, 0, 0, false).await?;
 
         assert_eq!(matches.len(), 0);
 
@@ -243,32 +289,32 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_engine_search_file_not_found() {
+    #[tokio::test]
+    async fn test_engine_search_file_not_found() {
         let adapters: Vec<Arc<dyn Adapter>> = vec![Arc::new(PlainTextAdapter::new())];
         let engine = RgaEngine::new(adapters);
 
         let non_existent = Path::new("/tmp/this_file_does_not_exist_12345.txt");
         let matcher = grep_regex::RegexMatcher::new("test").unwrap();
 
-        let result = engine.search(non_existent, matcher);
+        let result = engine.search(non_existent, matcher, 0, 0, false).await;
         assert!(result.is_err(), "Should fail for non-existent file");
     }
 
-    #[test]
-    fn test_engine_search_no_adapter() {
+    #[tokio::test]
+    async fn test_engine_search_no_adapter() {
         let adapters: Vec<Arc<dyn Adapter>> = vec![Arc::new(PlainTextAdapter::new())];
         let engine = RgaEngine::new(adapters);
 
         let unsupported = Path::new("/tmp/test.xyz");
         let matcher = grep_regex::RegexMatcher::new("test").unwrap();
 
-        let result = engine.search(unsupported, matcher);
+        let result = engine.search(unsupported, matcher, 0, 0, false).await;
         assert!(result.is_err(), "Should fail when no adapter can handle file");
     }
 
-    #[test]
-    fn test_engine_search_empty_file() -> Result<()> {
+    #[tokio::test]
+    async fn test_engine_search_empty_file() -> Result<()> {
         let adapters: Vec<Arc<dyn Adapter>> = vec![Arc::new(PlainTextAdapter::new())];
         let engine = RgaEngine::new(adapters);
 
@@ -280,7 +326,7 @@ mod tests {
         std::fs::copy(temp_file.path(), &temp_path)?;
 
         let matcher = grep_regex::RegexMatcher::new("test")?;
-        let matches = engine.search(&temp_path, matcher)?;
+        let matches = engine.search(&temp_path, matcher, 0, 0, false).await?;
 
         assert_eq!(matches.len(), 0, "Empty file should have no matches");
 
@@ -288,8 +334,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_engine_search_unicode() -> Result<()> {
+    #[tokio::test]
+    async fn test_engine_search_unicode() -> Result<()> {
         let adapters: Vec<Arc<dyn Adapter>> = vec![Arc::new(PlainTextAdapter::new())];
         let engine = RgaEngine::new(adapters);
 
@@ -302,7 +348,7 @@ mod tests {
 
         // Search for Unicode characters
         let matcher = grep_regex::RegexMatcher::new("世界")?;
-        let matches = engine.search(&temp_path, matcher)?;
+        let matches = engine.search(&temp_path, matcher, 0, 0, false).await?;
 
         assert_eq!(matches.len(), 1, "Should find Unicode match");
         assert!(matches[0].line_text.contains("世界"));
@@ -311,8 +357,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_engine_search_case_insensitive() -> Result<()> {
+    #[tokio::test]
+    async fn test_engine_search_case_insensitive() -> Result<()> {
         let adapters: Vec<Arc<dyn Adapter>> = vec![Arc::new(PlainTextAdapter::new())];
         let engine = RgaEngine::new(adapters);
 
@@ -327,7 +373,7 @@ mod tests {
         let matcher = grep_regex::RegexMatcherBuilder::new()
             .case_insensitive(true)
             .build("hello")?;
-        let matches = engine.search(&temp_path, matcher)?;
+        let matches = engine.search(&temp_path, matcher, 0, 0, false).await?;
 
         assert_eq!(matches.len(), 3, "Should find all case variations");
 
@@ -335,8 +381,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_engine_search_regex_pattern() -> Result<()> {
+    #[tokio::test]
+    async fn test_engine_search_regex_pattern() -> Result<()> {
         let adapters: Vec<Arc<dyn Adapter>> = vec![Arc::new(PlainTextAdapter::new())];
         let engine = RgaEngine::new(adapters);
 
@@ -349,7 +395,7 @@ mod tests {
 
         // Regex pattern to match "test" followed by digits
         let matcher = grep_regex::RegexMatcher::new(r"test\d+")?;
-        let matches = engine.search(&temp_path, matcher)?;
+        let matches = engine.search(&temp_path, matcher, 0, 0, false).await?;
 
         assert_eq!(matches.len(), 2, "Should match regex pattern");
         assert!(matches[0].line_text.contains("test123"));
@@ -381,8 +427,8 @@ mod tests {
         assert_eq!(pdf_adapter.unwrap().name(), "pdf");
     }
 
-    #[test]
-    fn test_engine_search_metadata_propagation() -> Result<()> {
+    #[tokio::test]
+    async fn test_engine_search_metadata_propagation() -> Result<()> {
         let adapters: Vec<Arc<dyn Adapter>> = vec![Arc::new(PlainTextAdapter::new())];
         let engine = RgaEngine::new(adapters);
 
@@ -394,7 +440,7 @@ mod tests {
         std::fs::copy(temp_file.path(), &temp_path)?;
 
         let matcher = grep_regex::RegexMatcher::new("match")?;
-        let matches = engine.search(&temp_path, matcher)?;
+        let matches = engine.search(&temp_path, matcher, 0, 0, false).await?;
 
         assert_eq!(matches.len(), 2);
 

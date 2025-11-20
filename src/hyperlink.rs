@@ -19,9 +19,16 @@ enum Part {
 }
 
 impl HyperlinkTemplate {
-    /// Parse a template string like "file://{path}#page={page}".
+    /// Parse a template string like "file://{path}#page={meta:page}".
+    ///
+    /// Supports placeholders:
+    /// - {path} - file path
+    /// - {line} - line number
+    /// - {matchtext} - matched text (URL-encoded)
+    /// - {meta:KEY} - metadata field (e.g., {meta:page})
     pub fn parse(template: &str) -> Result<Self, String> {
-        let re = Regex::new(r"\{([a-zA-Z_]+)\}").unwrap();
+        // Match {identifier} or {meta:identifier}
+        let re = Regex::new(r"\{([a-zA-Z_][a-zA-Z0-9_]*(?::[a-zA-Z_][a-zA-Z0-9_]*)?)\}").unwrap();
         let mut parts = Vec::new();
         let mut last_end = 0;
 
@@ -90,23 +97,31 @@ impl HyperlinkTemplate {
         use std::borrow::Cow;
 
         let line_str = line_number.to_string();
-        let mut vars: HashMap<&str, Cow<str>> = HashMap::new();
+        let mut vars: HashMap<String, Cow<str>> = HashMap::new();
 
-        vars.insert("path", Cow::Borrowed(path));
-        vars.insert("matchtext", Cow::Borrowed(matchtext));
-        vars.insert("line", Cow::Borrowed(&line_str));
+        vars.insert("path".to_string(), Cow::Borrowed(path));
+        vars.insert("matchtext".to_string(), Cow::Borrowed(matchtext));
+        vars.insert("line".to_string(), Cow::Borrowed(&line_str));
 
-        // Extract metadata fields
+        // Extract metadata fields with "meta:" prefix
         if let Some(meta) = metadata {
             for (key, value) in meta.iter() {
-                vars.insert(Box::leak(key.as_ref().to_string().into_boxed_str()), Cow::Owned(value.to_string()));
+                // Insert both with and without "meta:" prefix for flexibility
+                let key_str = key.as_ref().to_string();
+                let value_str = value.to_string();
+
+                // With meta: prefix (e.g., "meta:page")
+                vars.insert(format!("meta:{}", key_str), Cow::Owned(value_str.clone()));
+
+                // Without prefix for backward compatibility (e.g., "page")
+                vars.insert(key_str, Cow::Owned(value_str));
             }
         }
 
         // Convert to HashMap<&str, &str> for substitute
         let str_vars: HashMap<&str, &str> = vars
             .iter()
-            .map(|(k, v)| (*k, v.as_ref()))
+            .map(|(k, v)| (k.as_str(), v.as_ref()))
             .collect();
 
         self.substitute(&str_vars)

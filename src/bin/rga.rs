@@ -15,10 +15,52 @@ use rga::engine::{MatchResult, RgaEngine};
 use rga::extraction::Adapter;
 use rga::hyperlink::{HyperlinkTemplate, generate_osc8};
 use rga::matching::FastFileMatcher;
-use std::path::Path;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use structopt::StructOpt;
 use schemars::schema_for;
+use serde::{Serialize, Deserialize};
+
+/// JSON output event types (compatible with ripgrep --json format)
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data")]
+#[serde(rename_all = "lowercase")]
+enum JsonEvent {
+    Begin(JsonBegin),
+    Match(JsonMatch),
+    End(JsonEnd),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct JsonBegin {
+    path: JsonPath,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct JsonPath {
+    text: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct JsonMatch {
+    path: JsonPath,
+    lines: JsonLines,
+    line_number: u64,
+    absolute_offset: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<HashMap<String, serde_json::Value>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct JsonLines {
+    text: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct JsonEnd {
+    path: JsonPath,
+}
 
 /// Parsed ripgrep-compatible arguments
 #[derive(Debug)]
@@ -28,15 +70,16 @@ struct RipgrepArgs {
     ignore_case: bool,
     line_number: bool,
     count: bool,
-    #[allow(dead_code)] // TODO: Implement context lines display
     before_context: usize,
-    #[allow(dead_code)] // TODO: Implement context lines display
     after_context: usize,
     color: ColorChoice,
-    #[allow(dead_code)] // TODO: Implement JSON output format
     json: bool,
     quiet: bool,
     max_count: Option<usize>,
+    files_with_matches: bool,  // -l
+    invert_match: bool,         // -v
+    word_regexp: bool,          // -w
+    line_regexp: bool,          // -x
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -113,7 +156,35 @@ fn parse_ripgrep_args(args: Vec<std::ffi::OsString>) -> Result<RipgrepArgs> {
             .long("max-count")
             .value_name("NUM")
             .help("Stop after NUM matches per file")
-            .value_parser(clap::value_parser!(usize)));
+            .value_parser(clap::value_parser!(usize)))
+        .arg(Arg::new("files-with-matches")
+            .short('l')
+            .long("files-with-matches")
+            .help("Only show names of files with matches")
+            .action(ArgAction::SetTrue))
+        .arg(Arg::new("invert-match")
+            .short('v')
+            .long("invert-match")
+            .help("Invert matching (select non-matching lines)")
+            .action(ArgAction::SetTrue))
+        .arg(Arg::new("word-regexp")
+            .short('w')
+            .long("word-regexp")
+            .help("Only match whole words")
+            .action(ArgAction::SetTrue))
+        .arg(Arg::new("line-regexp")
+            .short('x')
+            .long("line-regexp")
+            .help("Only match whole lines")
+            .action(ArgAction::SetTrue))
+        .arg(Arg::new("no-color")
+            .long("no-color")
+            .help("Never use colors (same as --color never)")
+            .action(ArgAction::SetTrue))
+        .arg(Arg::new("debug")
+            .long("debug")
+            .help("Show debug messages")
+            .action(ArgAction::SetTrue));
 
     let matches = app.try_get_matches_from(args)?;
 
@@ -126,10 +197,14 @@ fn parse_ripgrep_args(args: Vec<std::ffi::OsString>) -> Result<RipgrepArgs> {
         .map(|s| s.clone())
         .collect();
 
-    let color = match matches.get_one::<String>("color").map(|s| s.as_str()) {
-        Some("always") => ColorChoice::Always,
-        Some("never") => ColorChoice::Never,
-        _ => ColorChoice::Auto,
+    let color = if matches.get_flag("no-color") {
+        ColorChoice::Never
+    } else {
+        match matches.get_one::<String>("color").map(|s| s.as_str()) {
+            Some("always") => ColorChoice::Always,
+            Some("never") => ColorChoice::Never,
+            _ => ColorChoice::Auto,
+        }
     };
 
     let context = matches.get_one::<usize>("context").copied();
@@ -148,49 +223,34 @@ fn parse_ripgrep_args(args: Vec<std::ffi::OsString>) -> Result<RipgrepArgs> {
         json: matches.get_flag("json"),
         quiet: matches.get_flag("quiet"),
         max_count: matches.get_one::<usize>("max-count").copied(),
+        files_with_matches: matches.get_flag("files-with-matches"),
+        invert_match: matches.get_flag("invert-match"),
+        word_regexp: matches.get_flag("word-regexp"),
+        line_regexp: matches.get_flag("line-regexp"),
     })
 }
 
-fn list_adapters(config: RgaConfig) -> Result<()> {
-    let (enabled_adapters, disabled_adapters) = get_all_adapters(config.custom_adapters);
+fn list_adapters(_config: RgaConfig) -> Result<()> {
+    println!("Adapters (New Async Engine):\n");
 
-    println!("Adapters:\n");
-    let print = |adapter: Arc<dyn FileAdapter>| {
-        let meta = adapter.metadata();
-        let matchers = meta
-            .fast_matchers
-            .iter()
-            .map(|m| match m {
-                FastFileMatcher::FileExtension(ext) => format!(".{ext}"),
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
+    println!(" - **pdf**");
+    println!("     Extract text and metadata from PDF files");
+    println!("     Extensions: .pdf\n");
 
-        print!(
-            " - **{name}**\n     {desc}  \n     Extensions: {matchers}  \n",
-            name = meta.name,
-            desc = meta.description.replace('\n', "\n     "),
-            matchers = matchers,
-        );
-        println!();
-    };
+    println!(" - **plaintext**");
+    println!("     Process plain text files with line metadata");
+    println!("     Extensions: .txt, .log, .md, .rst, .adoc, .yaml, .yml, .json, .toml, .ini, .cfg, .conf");
+    println!("                .py, .js, .ts, .rs, .java, .c, .cpp, .h, .hpp");
+    println!("                .sh, .bash, .zsh, .fish, .xml, .html, .css, .sql\n");
 
-    for adapter in enabled_adapters {
-        print(adapter)
-    }
-
-    println!(
-        "The following adapters are disabled by default, and can be enabled using '--rga-adapters=+foo,bar':\n"
-    );
-
-    for adapter in disabled_adapters {
-        print(adapter)
-    }
+    println!("Note: Only PDF and PlainText adapters are integrated with the new async engine.");
+    println!("      Other adapters (ZIP, TAR, etc.) require FileAdapter→Adapter wrapper (TODO).");
 
     Ok(())
 }
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     // Set debugging early
     if std::env::args().any(|e| e == "--debug") {
         unsafe { std::env::set_var("RUST_LOG", "debug") };
@@ -213,7 +273,7 @@ fn main() -> Result<()> {
     if passthrough_args.is_empty() {
         RgaConfig::clap().print_help()?;
         println!();
-        return Ok(());
+        return Err(anyhow::anyhow!("No pattern or paths provided"));
     }
 
     // Parse ripgrep-compatible args
@@ -222,25 +282,66 @@ fn main() -> Result<()> {
     args_with_program.extend(passthrough_args);
     let rg_args = parse_ripgrep_args(args_with_program)?;
 
-    // Get adapters
-    let _adapters = get_adapters_filtered(config.custom_adapters.clone(), &config.adapters)?;
+    // Get all adapters (currently using hardcoded PDF + PlainText for new Adapter trait)
+    // Full integration requires adapter wrapper from FileAdapter to Adapter
+    let _old_adapters = get_adapters_filtered(config.custom_adapters.clone(), &config.adapters)?;
 
-    // Convert old FileAdapter to new Adapter trait
-    // TODO: Use filtered adapters instead of hardcoded list
-    let new_adapters: Vec<Arc<dyn Adapter>> = vec![
+    // Use new Adapter trait implementations
+    // Integrate adapters: native async + wrapped FileAdapters
+    use rga::adapters::file_adapter_wrapper::FileAdapterWrapper;
+
+    let mut adapters: Vec<Arc<dyn Adapter>> = vec![
+        // Native async adapters (direct implementation)
         Arc::new(rga::adapters::pdf::PdfAdapter::new()),
         Arc::new(rga::adapters::plaintext::PlainTextAdapter::new()),
     ];
 
-    let engine = RgaEngine::new(new_adapters);
+    // Wrap old FileAdapters with FileAdapterWrapper
+    // Order matters: higher priority adapters first
+    let (enabled_file_adapters, disabled_file_adapters) = rga::adapters::get_all_adapters(None);
+
+    // Combine both enabled and disabled adapters (respect user config later)
+    let all_file_adapters: Vec<Arc<dyn rga::adapters::FileAdapter>> = enabled_file_adapters
+        .into_iter()
+        .chain(disabled_file_adapters.into_iter())
+        .collect();
+
+    for file_adapter in all_file_adapters {
+        let adapter_name = file_adapter.metadata().name.as_str();
+
+        // Skip adapters that recurse (ZIP, TAR) for now - they need multi-file support
+        if file_adapter.metadata().recurses {
+            log::debug!("Skipping recursive adapter: {}", adapter_name);
+            continue;
+        }
+
+        // Skip adapters we already have native implementations for
+        if adapter_name == "pdf" || adapter_name == "plaintext" {
+            continue;
+        }
+
+        log::debug!("Wrapping FileAdapter: {}", adapter_name);
+        adapters.push(Arc::new(FileAdapterWrapper::new(file_adapter)));
+    }
+
+    let engine = RgaEngine::new(adapters);
+
+    // Modify pattern for -w (word regexp) and -x (line regexp)
+    let pattern = if rg_args.line_regexp {
+        format!("^(?:{})$", rg_args.pattern)
+    } else if rg_args.word_regexp {
+        format!(r"\b(?:{})\b", rg_args.pattern)
+    } else {
+        rg_args.pattern.clone()
+    };
 
     // Create matcher with flags
     let matcher = if rg_args.ignore_case {
         RegexMatcherBuilder::new()
             .case_insensitive(true)
-            .build(&rg_args.pattern)?
+            .build(&pattern)?
     } else {
-        RegexMatcher::new(&rg_args.pattern)?
+        RegexMatcher::new(&pattern)?
     };
 
     // Parse hyperlink template
@@ -265,14 +366,14 @@ fn main() -> Result<()> {
         }
 
         if path.is_file() {
-            match search_file(&engine, &matcher, path, hyperlink_template.as_ref(), &config, &rg_args) {
+            match search_file(&engine, &matcher, path, hyperlink_template.as_ref(), &config, &rg_args).await {
                 Ok(count) => total_matches += count,
                 Err(e) => {
                     log::warn!("Error searching {}: {}", path.display(), e);
                 }
             }
         } else if path.is_dir() {
-            match search_directory(&engine, &matcher, path, hyperlink_template.as_ref(), &config, &rg_args) {
+            match search_directory(&engine, &matcher, path, hyperlink_template.as_ref(), &config, &rg_args).await {
                 Ok(count) => total_matches += count,
                 Err(e) => {
                     log::warn!("Error searching directory {}: {}", path.display(), e);
@@ -288,7 +389,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn search_file(
+async fn search_file(
     engine: &RgaEngine,
     matcher: &grep_regex::RegexMatcher,
     path: &Path,
@@ -296,7 +397,18 @@ fn search_file(
     _config: &RgaConfig,
     rg_args: &RipgrepArgs,
 ) -> Result<usize> {
-    let matches = engine.search(path, matcher).context("Search failed")?;
+    let matches = engine
+        .search(path, matcher, rg_args.before_context, rg_args.after_context, rg_args.invert_match)
+        .await
+        .context("Search failed")?;
+
+    // Handle files-with-matches mode (-l)
+    if rg_args.files_with_matches {
+        if !matches.is_empty() {
+            println!("{}", path.display());
+        }
+        return Ok(matches.len());
+    }
 
     // Handle count mode
     if rg_args.count {
@@ -307,6 +419,16 @@ fn search_file(
     // Handle quiet mode
     if rg_args.quiet && !matches.is_empty() {
         return Ok(matches.len());
+    }
+
+    // JSON mode: output begin event
+    if rg_args.json && !matches.is_empty() {
+        let begin = JsonEvent::Begin(JsonBegin {
+            path: JsonPath {
+                text: path.display().to_string(),
+            },
+        });
+        println!("{}", serde_json::to_string(&begin)?);
     }
 
     // Handle max-count
@@ -320,32 +442,63 @@ fn search_file(
         output_match(path, m, hyperlink_template, rg_args)?;
     }
 
+    // JSON mode: output end event
+    if rg_args.json && !matches.is_empty() {
+        let end = JsonEvent::End(JsonEnd {
+            path: JsonPath {
+                text: path.display().to_string(),
+            },
+        });
+        println!("{}", serde_json::to_string(&end)?);
+    }
+
     Ok(matches.len())
 }
 
-fn search_directory(
+/// Search directory iteratively (non-recursive) using a queue.
+async fn search_directory(
     engine: &RgaEngine,
     matcher: &grep_regex::RegexMatcher,
-    dir: &Path,
+    start_dir: &Path,
     hyperlink_template: Option<&HyperlinkTemplate>,
     config: &RgaConfig,
     rg_args: &RipgrepArgs,
 ) -> Result<usize> {
     let mut total = 0;
+    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+    queue.push_back(start_dir.to_path_buf());
 
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-
-        if path.is_file() {
-            match search_file(engine, matcher, &path, hyperlink_template, config, rg_args) {
-                Ok(count) => total += count,
-                Err(_) => {
-                    // Silently skip files that can't be searched
-                }
+    while let Some(current_dir) = queue.pop_front() {
+        let entries = match std::fs::read_dir(&current_dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                log::warn!("Cannot read directory {}: {}", current_dir.display(), e);
+                continue;
             }
-        } else if path.is_dir() {
-            total += search_directory(engine, matcher, &path, hyperlink_template, config, rg_args)?;
+        };
+
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    log::warn!("Cannot read directory entry: {}", e);
+                    continue;
+                }
+            };
+
+            let path = entry.path();
+
+            if path.is_file() {
+                match search_file(engine, matcher, &path, hyperlink_template, config, rg_args).await {
+                    Ok(count) => total += count,
+                    Err(e) => {
+                        log::debug!("Cannot search file {}: {}", path.display(), e);
+                    }
+                }
+            } else if path.is_dir() {
+                // Add subdirectory to queue for processing
+                queue.push_back(path);
+            }
         }
     }
 
@@ -359,12 +512,70 @@ fn output_match(
     rg_args: &RipgrepArgs,
 ) -> Result<()> {
     let path_str = path.display().to_string();
+
+    // JSON mode: output match as JSON event
+    if rg_args.json {
+        // Convert grep_metadata::MatchMetadata to HashMap<String, serde_json::Value>
+        let metadata_map = m.metadata.as_ref().map(|meta| {
+            let mut map = HashMap::new();
+            for (key, value) in meta.iter() {
+                use grep_metadata::MetaValue;
+                let json_value = match value {
+                    MetaValue::Int(i) => serde_json::Value::Number((*i).into()),
+                    MetaValue::Str(s) => serde_json::Value::String(s.to_string()),
+                    MetaValue::Float(f) => {
+                        serde_json::Number::from_f64(*f)
+                            .map(serde_json::Value::Number)
+                            .unwrap_or(serde_json::Value::Null)
+                    }
+                    MetaValue::Bool(b) => serde_json::Value::Bool(*b),
+                };
+                map.insert(key.as_ref().to_string(), json_value);
+            }
+            map
+        });
+
+        let json_match = JsonEvent::Match(JsonMatch {
+            path: JsonPath {
+                text: path_str.clone(),
+            },
+            lines: JsonLines {
+                // Ensure text ends with newline (ripgrep format)
+                text: if m.line_text.ends_with('\n') {
+                    m.line_text.clone()
+                } else {
+                    format!("{}\n", m.line_text)
+                },
+            },
+            line_number: m.line_number,
+            absolute_offset: m.byte_offset,
+            metadata: metadata_map,
+        });
+
+        println!("{}", serde_json::to_string(&json_match)?);
+        return Ok(());
+    }
+
+    // Text mode (original implementation)
     let matchtext = "";
 
     // Check color setting (--no-color disables hyperlinks too)
     let use_color = matches!(rg_args.color, ColorChoice::Always)
         || (matches!(rg_args.color, ColorChoice::Auto) && atty::is(atty::Stream::Stdout));
 
+    // Output before-context lines
+    if !m.context_before.is_empty() {
+        for (i, ctx_line) in m.context_before.iter().enumerate() {
+            let ctx_line_num = m.line_number.saturating_sub((m.context_before.len() - i) as u64);
+            if rg_args.line_number {
+                println!("{}-{}:{}", path_str, ctx_line_num, ctx_line.trim_end());
+            } else {
+                println!("{}-{}", path_str, ctx_line.trim_end());
+            }
+        }
+    }
+
+    // Output match line
     if use_color && hyperlink_template.is_some() {
         let template = hyperlink_template.unwrap();
         let url = template
@@ -411,6 +622,18 @@ fn output_match(
             metadata_info,
             m.line_text.trim_end()
         );
+    }
+
+    // Output after-context lines
+    if !m.context_after.is_empty() {
+        for (i, ctx_line) in m.context_after.iter().enumerate() {
+            let ctx_line_num = m.line_number + (i as u64) + 1;
+            if rg_args.line_number {
+                println!("{}-{}:{}", path_str, ctx_line_num, ctx_line.trim_end());
+            } else {
+                println!("{}-{}", path_str, ctx_line.trim_end());
+            }
+        }
     }
 
     Ok(())

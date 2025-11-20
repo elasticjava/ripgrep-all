@@ -7,12 +7,12 @@ use std::fs;
 use std::io::Write;
 use tempfile::{NamedTempFile, TempDir};
 
-/// Helper to run rga-new binary
+/// Helper to run rga binary
 fn run_rga(args: &[&str]) -> std::process::Output {
-    Command::new("./target/debug/rga-new")
+    Command::new("./target/debug/rga")
         .args(args)
         .output()
-        .expect("Failed to run rga-new")
+        .expect("Failed to run rga")
 }
 
 /// Helper to create temp text file
@@ -42,7 +42,7 @@ fn test_cli_missing_pattern() {
     assert!(!output.status.success(), "Should fail without pattern");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("PATTERN") || stderr.contains("required"),
+    assert!(stderr.contains("pattern") || stderr.contains("PATTERN") || stderr.contains("required"),
             "Error message should mention missing pattern");
 }
 
@@ -54,7 +54,7 @@ fn test_cli_missing_path() {
     assert!(!output.status.success(), "Should fail without paths");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("No paths") || stderr.contains("PATH"),
+    assert!(stderr.contains("paths") || stderr.contains("PATH"),
             "Error message should mention missing paths");
 }
 
@@ -100,6 +100,7 @@ fn test_cli_hyperlink_format_basic() {
 
     let output = run_rga(&[
         "--hyperlink-format=file://{path}#L{line}",
+        "--color=always", // Required for hyperlinks to be emitted
         "match",
         path,
     ]);
@@ -119,6 +120,7 @@ fn test_cli_hyperlink_with_metadata() {
 
     let output = run_rga(&[
         "--hyperlink-format=file://{path}#L{line}&meta={meta:line}",
+        "--color=always", // Required for hyperlinks to be emitted
         "match",
         path,
     ]);
@@ -126,6 +128,8 @@ fn test_cli_hyperlink_with_metadata() {
     assert!(output.status.success());
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    // Check for OSC-8 hyperlink with line number
+    assert!(stdout.contains("\x1b]8;;"), "Should contain hyperlink start");
     assert!(stdout.contains("#L2"), "Should include line number in URL");
 }
 
@@ -159,12 +163,14 @@ fn test_cli_search_pdf_hyperlink() {
 
     let output = run_rga(&[
         "--hyperlink-format=file://{path}#page={meta:page}",
+        "--color=always", // Required for hyperlinks to be emitted
         "test",
         pdf_path,
     ]);
 
     if output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("\x1b]8;;"), "Should contain hyperlink start");
         assert!(stdout.contains("#page=1"), "Should include page in hyperlink");
     }
 }
@@ -253,14 +259,21 @@ fn test_cli_output_format() {
     let file = create_temp_txt("Test line");
     let path = file.path().to_str().unwrap();
 
+    // Test without -n: basic output format path:text
     let output = run_rga(&["Test", path]);
-
     assert!(output.status.success());
-
     let stdout = String::from_utf8_lossy(&output.stdout);
-    // Output format: path:line_number [metadata]:text
-    assert!(stdout.contains(":1"), "Should include line number");
-    assert!(stdout.contains("[line=1]"), "Should include metadata");
+    // Output format: path:text
+    assert!(stdout.contains("Test line"), "Should include matched text");
+    assert!(stdout.contains(path), "Should include file path");
+
+    // Test with -n: should show explicit line number
+    let output = run_rga(&["-n", "Test", path]);
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Output format: path:line_number:text
+    assert!(stdout.contains(":1:"), "Should include line number with -n flag");
+    assert!(stdout.contains("Test line"), "Should include matched text");
 }
 
 // New flag tests

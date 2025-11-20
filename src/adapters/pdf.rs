@@ -6,8 +6,8 @@ use crate::extraction::{Adapter, ExtractionOutput};
 use anyhow::{Context, Result};
 use grep_metadata::{MatchMetadata, MetaRegion, MetaValue, VecMetaProvider};
 use pdf_extract::extract_text_from_mem;
-use std::io::Read;
 use std::path::Path;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// PDF adapter that extracts text and adds page metadata.
 pub struct PdfAdapter;
@@ -18,6 +18,7 @@ impl PdfAdapter {
     }
 }
 
+#[async_trait::async_trait]
 impl Adapter for PdfAdapter {
     fn name(&self) -> &str {
         "pdf"
@@ -30,11 +31,12 @@ impl Adapter for PdfAdapter {
             .unwrap_or(false)
     }
 
-    fn extract(&self, mut reader: Box<dyn Read + Send>) -> Result<ExtractionOutput> {
+    async fn extract(&self, mut reader: Box<dyn AsyncRead + Send + Unpin>) -> Result<ExtractionOutput> {
         // Read entire PDF into memory
         let mut pdf_data = Vec::new();
         reader
             .read_to_end(&mut pdf_data)
+            .await
             .context("Failed to read PDF data")?;
 
         // Extract text (pdf-extract provides all text, not page-by-page)
@@ -97,6 +99,23 @@ mod tests {
     use super::*;
     use grep_metadata::MetadataProvider;
     use std::io::Cursor;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    // Helper: wrap std::io::Cursor to implement AsyncRead
+    struct AsyncCursor<T>(Cursor<T>);
+
+    impl<T: AsRef<[u8]> + Unpin> tokio::io::AsyncRead for AsyncCursor<T> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let amt = std::io::Read::read(&mut self.0, buf.initialize_unfilled())?;
+            buf.advance(amt);
+            Poll::Ready(Ok(()))
+        }
+    }
 
     #[test]
     fn test_pdf_can_handle() {
@@ -118,30 +137,30 @@ mod tests {
     // For unit tests, we would need to mock the pdf-extract library
     // or provide test fixtures. For now, we verify the API contract.
 
-    #[test]
-    fn test_pdf_extract_with_empty_data() {
+    #[tokio::test]
+    async fn test_pdf_extract_with_empty_data() {
         let adapter = PdfAdapter::new();
-        let reader: Box<dyn Read + Send> = Box::new(Cursor::new(vec![]));
+        let reader: Box<dyn AsyncRead + Send + Unpin> = Box::new(AsyncCursor(Cursor::new(vec![])));
 
-        let result = adapter.extract(reader);
+        let result = adapter.extract(reader).await;
 
         // Empty data should fail
         assert!(result.is_err());
     }
 
-    #[test]
-    fn test_pdf_extract_with_invalid_data() {
+    #[tokio::test]
+    async fn test_pdf_extract_with_invalid_data() {
         let adapter = PdfAdapter::new();
-        let reader: Box<dyn Read + Send> = Box::new(Cursor::new(b"Not a PDF"));
+        let reader: Box<dyn AsyncRead + Send + Unpin> = Box::new(AsyncCursor(Cursor::new(b"Not a PDF")));
 
-        let result = adapter.extract(reader);
+        let result = adapter.extract(reader).await;
 
         // Invalid PDF should fail
         assert!(result.is_err());
     }
 
-    #[test]
-    fn test_pdf_extract_real_pdf() {
+    #[tokio::test]
+    async fn test_pdf_extract_real_pdf() {
         // Test with actual PDF file
         let adapter = PdfAdapter::new();
         let pdf_path = Path::new("exampledir/short.pdf");
@@ -151,10 +170,10 @@ mod tests {
             return;
         }
 
-        let file = std::fs::File::open(pdf_path).unwrap();
-        let reader: Box<dyn Read + Send> = Box::new(file);
+        let file = tokio::fs::File::open(pdf_path).await.unwrap();
+        let reader: Box<dyn AsyncRead + Send + Unpin> = Box::new(file);
 
-        let result = adapter.extract(reader);
+        let result = adapter.extract(reader).await;
         assert!(result.is_ok(), "Should extract real PDF successfully");
 
         let output = result.unwrap();
@@ -174,8 +193,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_pdf_single_page_no_form_feeds() {
+    #[tokio::test]
+    async fn test_pdf_single_page_no_form_feeds() {
         // Test PDF extraction when there are no form feed characters
         let adapter = PdfAdapter::new();
 
@@ -187,10 +206,10 @@ mod tests {
             return;
         }
 
-        let file = std::fs::File::open(pdf_path).unwrap();
-        let reader: Box<dyn Read + Send> = Box::new(file);
+        let file = tokio::fs::File::open(pdf_path).await.unwrap();
+        let reader: Box<dyn AsyncRead + Send + Unpin> = Box::new(file);
 
-        let result = adapter.extract(reader);
+        let result = adapter.extract(reader).await;
         assert!(result.is_ok());
 
         let output = result.unwrap();
@@ -226,8 +245,8 @@ mod tests {
         assert!(adapter.can_handle(Path::new("test.pDf")));
     }
 
-    #[test]
-    fn test_pdf_extract_with_unicode() {
+    #[tokio::test]
+    async fn test_pdf_extract_with_unicode() {
         // This test verifies that Unicode in PDFs is handled correctly
         let pdf_path = Path::new("exampledir/short.pdf");
 
@@ -236,10 +255,10 @@ mod tests {
         }
 
         let adapter = PdfAdapter::new();
-        let file = std::fs::File::open(pdf_path).unwrap();
-        let reader: Box<dyn Read + Send> = Box::new(file);
+        let file = tokio::fs::File::open(pdf_path).await.unwrap();
+        let reader: Box<dyn AsyncRead + Send + Unpin> = Box::new(file);
 
-        let result = adapter.extract(reader);
+        let result = adapter.extract(reader).await;
         assert!(result.is_ok());
 
         let output = result.unwrap();
@@ -250,8 +269,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_pdf_metadata_provider_coverage() {
+    #[tokio::test]
+    async fn test_pdf_metadata_provider_coverage() {
         // Test that metadata is available throughout the document
         let pdf_path = Path::new("exampledir/short.pdf");
 
@@ -260,10 +279,10 @@ mod tests {
         }
 
         let adapter = PdfAdapter::new();
-        let file = std::fs::File::open(pdf_path).unwrap();
-        let reader: Box<dyn Read + Send> = Box::new(file);
+        let file = tokio::fs::File::open(pdf_path).await.unwrap();
+        let reader: Box<dyn AsyncRead + Send + Unpin> = Box::new(file);
 
-        let result = adapter.extract(reader).unwrap();
+        let result = adapter.extract(reader).await.unwrap();
 
         // Test metadata at various offsets
         for offset in [0, 10, 50, 100] {

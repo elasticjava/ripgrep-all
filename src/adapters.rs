@@ -1,6 +1,7 @@
 pub mod custom;
 pub mod decompress;
 pub mod ffmpeg;
+pub mod file_adapter_wrapper;
 pub mod mbox;
 pub mod pdf;
 pub mod plaintext;

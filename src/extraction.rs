@@ -5,11 +5,33 @@
 
 use anyhow::Result;
 use grep_metadata::VecMetaProvider;
-use std::io::Read;
 use std::path::Path;
 
 #[cfg(test)]
 use grep_metadata::{MatchMetadata, MetaRegion, MetaValue, MetadataProvider};
+
+#[cfg(test)]
+mod test_helpers {
+    use std::io::Cursor;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::AsyncRead;
+
+    // Helper: wrap std::io::Cursor to implement AsyncRead
+    pub(super) struct AsyncCursor<T>(pub Cursor<T>);
+
+    impl<T: AsRef<[u8]> + Unpin> AsyncRead for AsyncCursor<T> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let amt = std::io::Read::read(&mut self.0, buf.initialize_unfilled())?;
+            buf.advance(amt);
+            Poll::Ready(Ok(()))
+        }
+    }
+}
 
 /// Output from an adapter extraction.
 ///
@@ -48,9 +70,12 @@ impl ExtractionOutput {
     }
 }
 
+use tokio::io::AsyncRead;
+
 /// Trait for file format adapters.
 ///
-/// Replaces the old async `FileAdapter` trait with a simpler synchronous interface.
+/// Async interface for extracting text and metadata from files.
+#[async_trait::async_trait]
 pub trait Adapter: Send + Sync {
     /// Get adapter metadata (name, version, etc.).
     fn name(&self) -> &str;
@@ -59,7 +84,7 @@ pub trait Adapter: Send + Sync {
     fn can_handle(&self, path: &Path) -> bool;
 
     /// Extract text and metadata from the input.
-    fn extract(&self, reader: Box<dyn Read + Send>) -> Result<ExtractionOutput>;
+    async fn extract(&self, reader: Box<dyn AsyncRead + Send + Unpin>) -> Result<ExtractionOutput>;
 }
 
 #[cfg(test)]
@@ -160,6 +185,7 @@ mod tests {
         extension: String,
     }
 
+    #[async_trait::async_trait]
     impl Adapter for MockAdapter {
         fn name(&self) -> &str {
             &self.name
@@ -172,9 +198,11 @@ mod tests {
                 .unwrap_or(false)
         }
 
-        fn extract(&self, mut reader: Box<dyn Read + Send>) -> Result<ExtractionOutput> {
+        async fn extract(&self, mut reader: Box<dyn AsyncRead + Send + Unpin>) -> Result<ExtractionOutput> {
+            use tokio::io::AsyncReadExt;
+
             let mut text = Vec::new();
-            reader.read_to_end(&mut text)?;
+            reader.read_to_end(&mut text).await?;
 
             // Simple mock: add metadata for every 10 bytes
             let mut regions = Vec::new();
@@ -207,17 +235,20 @@ mod tests {
         assert!(!adapter.can_handle(Path::new("no_extension")));
     }
 
-    #[test]
-    fn test_mock_adapter_extract() {
+    #[tokio::test]
+    async fn test_mock_adapter_extract() {
+        use test_helpers::AsyncCursor;
+        use std::io::Cursor;
+
         let adapter = MockAdapter {
             name: "mock".to_string(),
             extension: "txt".to_string(),
         };
 
         let data = b"1234567890ABCDEFGHIJ".to_vec();
-        let reader: Box<dyn Read + Send> = Box::new(std::io::Cursor::new(data.clone()));
+        let reader: Box<dyn AsyncRead + Send + Unpin> = Box::new(AsyncCursor(Cursor::new(data.clone())));
 
-        let output = adapter.extract(reader).unwrap();
+        let output = adapter.extract(reader).await.unwrap();
 
         assert_eq!(output.text, data);
         assert_eq!(output.region_count(), 2); // 10 + 10 bytes = 2 chunks

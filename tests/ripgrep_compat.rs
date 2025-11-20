@@ -12,8 +12,8 @@ const RIPGREP_TESTS_DIR: &str = "~/Development/spielwiese/ripgrep/tests";
 /// Helper to expand tilde in paths
 fn expand_tilde(path: &str) -> PathBuf {
     if path.starts_with("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(&path[2..]);
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(&path[2..]);
         }
     }
     PathBuf::from(path)
@@ -26,10 +26,10 @@ fn ripgrep_tests_available() -> bool {
 
 /// Run rga with args and return output
 fn run_rga(args: &[&str]) -> std::process::Output {
-    Command::new("./target/debug/rga-v2")
+    Command::new("./target/debug/rga")
         .args(args)
         .output()
-        .expect("Failed to run rga-v2")
+        .expect("Failed to run rga")
 }
 
 /// Run ripgrep with args and return output
