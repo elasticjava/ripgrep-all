@@ -135,8 +135,9 @@ impl Adapter for FileAdapterWrapper {
         let text = String::from_utf8_lossy(&extracted_content).to_string();
 
         // Parse metadata from line prefixes in the output
-        // Format: "PREFIX:file.txt: content" where PREFIX contains metadata
-        // Example: "myarchive.zip: inner.txt: Page 1: content"
+        // The old FileAdapter prefixes lines with contextual information like:
+        // "archive.zip: inner.pdf: Page 1: actual content"
+        // We need to extract ALL metadata from this prefix hierarchy
         let mut regions = Vec::new();
         let mut current_offset = 0u64;
 
@@ -145,18 +146,31 @@ impl Adapter for FileAdapterWrapper {
             let mut line_meta = grep_metadata::MatchMetadata::new();
             line_meta.insert("line", grep_metadata::MetaValue::Int((line_num + 1) as i64));
 
-            // Try to extract archive path from line prefix
-            // Format: "archive.zip: inner_file.txt: actual content"
-            if let Some(colon_pos) = line.find(':') {
-                let prefix_part = &line[..colon_pos];
-                if !prefix_part.is_empty() {
-                    // Store archive path as metadata
-                    let archive_file_key: &'static str =
-                        Box::leak("archive_file".to_string().into_boxed_str());
-                    line_meta.insert(
-                        archive_file_key,
-                        grep_metadata::MetaValue::Str(prefix_part.to_string().into()),
-                    );
+            // Parse ALL colon-separated prefix parts
+            // Format examples:
+            // - "archive.zip: inner.pdf: Page 1: content" → archive_file, page
+            // - "test.tar: file.txt: content" → archive_file
+            // - "Page 5: content" → page
+            let parts: Vec<&str> = line.split(':').collect();
+
+            // First part is typically the archive file path
+            if parts.len() > 1 && !parts[0].is_empty() {
+                let archive_file_key: &'static str = Box::leak("archive_file".to_string().into_boxed_str());
+                line_meta.insert(
+                    archive_file_key,
+                    grep_metadata::MetaValue::Str(parts[0].trim().to_string().into()),
+                );
+            }
+
+            // Look for "Page N" patterns in ALL parts (not just first)
+            for part in &parts {
+                let part_trim = part.trim();
+                if let Some(page_str) = part_trim.strip_prefix("Page ") {
+                    if let Ok(page_num) = page_str.trim().parse::<i64>() {
+                        let page_key: &'static str = Box::leak("page".to_string().into_boxed_str());
+                        line_meta.insert(page_key, grep_metadata::MetaValue::Int(page_num));
+                        break; // Only take first Page number found
+                    }
                 }
             }
 

@@ -553,7 +553,12 @@ fn output_match(
     }
 
     // Text mode (original implementation)
-    let matchtext = "";
+    // Extract the matched text from the line using match_start/match_end
+    let matchtext = if m.match_start < m.line_text.len() && m.match_end <= m.line_text.len() {
+        &m.line_text[m.match_start..m.match_end]
+    } else {
+        ""
+    };
 
     // Check color setting (--no-color disables hyperlinks too)
     let use_color = matches!(rg_args.color, ColorChoice::Always)

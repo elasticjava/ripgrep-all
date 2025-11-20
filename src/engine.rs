@@ -123,12 +123,13 @@ impl RgaEngine {
                 let line_text = String::from_utf8_lossy(mat.base.bytes()).to_string();
                 let metadata = mat.metadata.cloned();
 
+                // Note: match_start/match_end will be filled later by re-applying the matcher
                 self.matches.push(MatchResult {
                     byte_offset,
                     line_number,
                     line_text,
-                    match_start: 0,
-                    match_end: mat.base.bytes().len(),
+                    match_start: 0,  // Placeholder, will be updated below
+                    match_end: 0,     // Placeholder, will be updated below
                     context_before: Vec::new(), // Will be filled below
                     context_after: Vec::new(),  // Will be filled below
                     metadata,
@@ -153,6 +154,19 @@ impl RgaEngine {
             Some(&extraction.metadata),
             &mut sink,
         )?;
+
+        // Fill in match_start/match_end by re-applying the matcher to each line
+        for match_result in &mut sink.matches {
+            let line_bytes = match_result.line_text.as_bytes();
+            if let Some(m) = matcher.find(line_bytes).ok().flatten() {
+                match_result.match_start = m.start();
+                match_result.match_end = m.end();
+            } else {
+                // Fallback: match the entire line
+                match_result.match_start = 0;
+                match_result.match_end = line_bytes.len();
+            }
+        }
 
         // Manually add context lines by parsing the extracted text
         if before_context > 0 || after_context > 0 {
